@@ -5,6 +5,85 @@ import Testing
 struct SteamHelperIntegrationTests {
     private let processBootstrap: Void = bootstrapTestProcess()
 
+    @Test(arguments: [
+        ["anonymous", "50276138", "1"],
+        ["1", "50276138", "anonymous"],
+    ])
+    func testCK3SelectsOnlyTheNumericAccountWithAnAppsEntry(accountOrder: [String]) throws {
+        let steamRoot = try makeTemporaryRoot("ck3-account")
+        defer { try? FileManager.default.removeItem(at: steamRoot) }
+
+        for account in accountOrder {
+            try writeCK3Profile(account, under: steamRoot, hasApp: account != "1")
+        }
+
+        let helper = SteamHelperClient(executableURL: try rustHelperExecutable(), steamRootURL: steamRoot)
+        let selected = steamRoot.appendingPathComponent("userdata/50276138/config/localconfig.vdf")
+        let prefix = steamRoot.appendingPathComponent("run-prefix.sh")
+        let command = steamRoot.appendingPathComponent("run-command.sh")
+
+        let snapshot = try helper.launchOptionsAll(appID: 1158310)
+        #expect(snapshot.accounts.map(\.localConfigURL) == [selected])
+        #expect(snapshot.accounts.first?.launchOptions == "")
+        let installed = try helper.installLaunchOptions(appID: 1158310, prefixWrapper: prefix, commandWrapper: command)
+        #expect(installed == [selected])
+        let edited = try String(contentsOf: selected, encoding: .utf8)
+        #expect(edited.contains(#""1158310" { "LaunchOptions" "-depot" }"#))
+        #expect(try helper.launchOptionsAll(appID: 1158310).accounts.first?.launchOptions.contains("run-prefix.sh") == true)
+        let removed = try helper.removeLaunchOptions(appID: 1158310, prefixWrapper: prefix, commandWrapper: command)
+        #expect(removed == [selected])
+    }
+
+    @Test(arguments: [0, 2])
+    func testCK3RejectsMissingOrAmbiguousAccountsBeforeMutation(matchCount: Int) throws {
+        let steamRoot = try makeTemporaryRoot("ck3-account-count")
+        defer { try? FileManager.default.removeItem(at: steamRoot) }
+
+        let profiles = try ["anonymous", "50276138", "1"].map { account in
+            try writeCK3Profile(account, under: steamRoot, hasApp: account == "anonymous" || matchCount == 2)
+        }
+        let originals = try profiles.map { try Data(contentsOf: $0) }
+        let helper = SteamHelperClient(executableURL: try rustHelperExecutable(), steamRootURL: steamRoot)
+        let manager = SteamLaunchOptionsManager(helper: helper, steamSettings: try testSteamSettings())
+        let prefix = steamRoot.appendingPathComponent("run-prefix.sh")
+        let command = steamRoot.appendingPathComponent("run-command.sh")
+
+        for operation: () throws -> Void in [
+            { try manager.validateAccountBeforeQuitting(appID: 1158310) },
+            { _ = try helper.installLaunchOptions(appID: 1158310, prefixWrapper: prefix, commandWrapper: command) },
+            { _ = try helper.removeLaunchOptions(appID: 1158310, prefixWrapper: prefix, commandWrapper: command) },
+        ] {
+            do {
+                try operation()
+                Issue.record("Expected account selection to fail")
+            } catch {
+                #expect(error.localizedDescription.contains("found \(matchCount)"))
+            }
+        }
+        #expect(try profiles.map { try Data(contentsOf: $0) } == originals)
+    }
+
+    @discardableResult
+    private func writeCK3Profile(_ account: String, under steamRoot: URL, hasApp: Bool) throws -> URL {
+        let config = steamRoot.appendingPathComponent("userdata/\(account)/config/localconfig.vdf")
+        try FileManager.default.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let app = hasApp ? #""1158310" {}"# : ""
+        let text = """
+        "UserLocalConfigStore"
+        {
+            "Software" { "Valve" { "Steam" {
+                "depots" { "1158310" {} }
+                "Apps" {
+                    "depots" { "1158310" { "LaunchOptions" "-depot" } }
+                    \(app)
+                }
+            } } }
+        }
+        """
+        try text.write(to: config, atomically: true, encoding: .utf8)
+        return config
+    }
+
     @Test
     func testLocalConfigRoundTripAcrossMultipleAccounts() throws {
         let temporaryRoot = try makeTemporaryRoot("localconfig-roundtrip")

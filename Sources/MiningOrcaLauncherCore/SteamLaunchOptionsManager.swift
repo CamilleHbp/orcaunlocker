@@ -90,6 +90,12 @@ struct SteamLaunchOptionsManager {
         try helper.launchOptionsAll(appID: appID)
     }
 
+    func validateAccountBeforeQuitting(appID: UInt32) throws {
+        if appID == 1158310 {
+            _ = try inspect(appID: appID)
+        }
+    }
+
     func installHook(
         appID: UInt32,
         prefixWrapper: URL,
@@ -137,6 +143,7 @@ struct SteamLaunchOptionsManager {
         var restarted = false
 
         if wasRunning && restartSteamIfRunning {
+            try validateAccountBeforeQuitting(appID: appID)
             LauncherLog.logger.info(
                 "Steam is running; quitting it before Launch Options update",
                 metadata: ["app_id": "\(appID)"]

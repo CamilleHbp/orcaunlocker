@@ -9,6 +9,8 @@ use steam_vdf_parser::{Obj, parse_text};
 use crate::steam;
 use crate::vdf::object_obj_ci;
 
+const CK3_APP_ID: u32 = 1158310;
+
 #[derive(Serialize)]
 pub(crate) struct Snapshot {
     app_id: u32,
@@ -29,12 +31,16 @@ pub(crate) struct Mutation {
 
 pub(crate) fn inspect(app_id: u32, explicit_steam_root: Option<&Path>) -> Result<Snapshot> {
     let steam_root = steam::root(explicit_steam_root)?;
-    let configs = localconfig_paths(&steam_root)?;
+    let configs = localconfig_paths(&steam_root, app_id)?;
     let mut accounts = Vec::with_capacity(configs.len());
 
     for config in configs {
+        let launch_options = read_launch_options(&config, app_id)?;
+        if app_id == CK3_APP_ID && launch_options.is_none() {
+            bail!("Steam app {app_id} is missing from {}", config.display());
+        }
         accounts.push(Account {
-            launch_options: read_launch_options(&config, app_id)?,
+            launch_options: launch_options.unwrap_or_default(),
             localconfig: config.to_string_lossy().into_owned(),
         });
     }
@@ -74,7 +80,7 @@ where
     F: Fn(&str) -> String,
 {
     let steam_root = steam::root(explicit_steam_root)?;
-    let configs = localconfig_paths(&steam_root)?;
+    let configs = localconfig_paths(&steam_root, app_id)?;
     let mut updates = Vec::new();
 
     // Prepare every edit before the first write. A malformed/unreadable account
@@ -84,7 +90,11 @@ where
             .with_context(|| format!("could not read {}", path.display()))?;
         let text = std::str::from_utf8(&original)
             .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
-        let desired = transform(&launch_options_from_text(text, &path, app_id)?);
+        let current = launch_options_from_text(text, &path, app_id)?;
+        if app_id == CK3_APP_ID && current.is_none() {
+            bail!("Steam app {app_id} is missing from {}", path.display());
+        }
+        let desired = transform(current.as_deref().unwrap_or_default());
         let replacement = set_launch_options(text, app_id, &desired, &path)?;
 
         if replacement.as_bytes() == original.as_slice() {
@@ -111,43 +121,58 @@ where
     })
 }
 
-fn localconfig_paths(steam_root: &Path) -> Result<Vec<PathBuf>> {
+fn localconfig_paths(steam_root: &Path, app_id: u32) -> Result<Vec<PathBuf>> {
     let userdata = steam_root.join("userdata");
     let canonical_userdata = fs::canonicalize(&userdata)
         .with_context(|| format!("could not resolve {}", userdata.display()))?;
     let mut configs = Vec::new();
 
-    if let Ok(entries) = fs::read_dir(&userdata) {
-        for entry in entries.flatten() {
-            // Follow an account-directory symlink only far enough to validate the
-            // final localconfig against canonical userdata below.
-            if !entry.path().is_dir() {
-                continue;
-            }
+    let entries =
+        fs::read_dir(&userdata).with_context(|| format!("could not read {}", userdata.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("could not read {}", userdata.display()))?;
+        if app_id == CK3_APP_ID
+            && !entry.file_name().as_encoded_bytes().iter().all(u8::is_ascii_digit)
+        {
+            continue;
+        }
+        // Follow an account-directory symlink only far enough to validate the
+        // final localconfig against canonical userdata below.
+        if !entry.path().is_dir() {
+            continue;
+        }
 
-            let path = entry.path().join("config").join("localconfig.vdf");
-            if !path.is_file() {
-                continue;
-            }
-            if fs::symlink_metadata(&path)
-                .with_context(|| format!("could not inspect {}", path.display()))?
-                .file_type()
-                .is_symlink()
-            {
-                bail!("refusing symbolic-link Steam localconfig: {}", path.display());
-            }
+        let path = entry.path().join("config").join("localconfig.vdf");
+        if !path.is_file() {
+            continue;
+        }
+        if fs::symlink_metadata(&path)
+            .with_context(|| format!("could not inspect {}", path.display()))?
+            .file_type()
+            .is_symlink()
+        {
+            bail!("refusing symbolic-link Steam localconfig: {}", path.display());
+        }
 
-            let canonical = fs::canonicalize(&path)
-                .with_context(|| format!("could not resolve {}", path.display()))?;
-            if !canonical.starts_with(&canonical_userdata) {
-                bail!(
-                    "Steam localconfig resolves outside userdata: {} -> {}",
-                    path.display(),
-                    canonical.display()
-                );
-            }
+        let canonical = fs::canonicalize(&path)
+            .with_context(|| format!("could not resolve {}", path.display()))?;
+        if !canonical.starts_with(&canonical_userdata) {
+            bail!(
+                "Steam localconfig resolves outside userdata: {} -> {}",
+                path.display(),
+                canonical.display()
+            );
+        }
+        if app_id != CK3_APP_ID || read_launch_options(&path, app_id)?.is_some() {
             configs.push(path);
         }
+    }
+
+    if app_id == CK3_APP_ID && configs.len() != 1 {
+        bail!(
+            "expected exactly one numeric Steam profile with app {app_id} under Valve/Steam/Apps; found {}",
+            configs.len()
+        );
     }
     configs.sort();
 
@@ -157,13 +182,13 @@ fn localconfig_paths(steam_root: &Path) -> Result<Vec<PathBuf>> {
     Ok(configs)
 }
 
-fn read_launch_options(path: &Path, app_id: u32) -> Result<String> {
+fn read_launch_options(path: &Path, app_id: u32) -> Result<Option<String>> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("could not read {}", path.display()))?;
     launch_options_from_text(&text, path, app_id)
 }
 
-fn launch_options_from_text(text: &str, source: &Path, app_id: u32) -> Result<String> {
+fn launch_options_from_text(text: &str, source: &Path, app_id: u32) -> Result<Option<String>> {
     let parsed = parse_text(text)
         .map_err(|error| anyhow!("could not parse {}: {error}", source.display()))?;
     let root = parsed
@@ -173,8 +198,7 @@ fn launch_options_from_text(text: &str, source: &Path, app_id: u32) -> Result<St
     let app_key = app_id.to_string();
 
     Ok(nested_obj_ci(store, &["Software", "Valve", "Steam", "Apps", &app_key])
-        .and_then(|app| object_string_ci(app, "LaunchOptions"))
-        .unwrap_or_default())
+        .map(|app| object_string_ci(app, "LaunchOptions").unwrap_or_default()))
 }
 
 fn object_string_ci(root: &Obj<'_>, key: &str) -> Option<String> {
@@ -225,6 +249,9 @@ fn set_launch_options(text: &str, app_id: u32, value: &str, source: &Path) -> Re
 
     let app_key = app_id.to_string();
     let Some(app) = block(text, &app_key, apps.open + 1, apps.close) else {
+        if app_id == CK3_APP_ID {
+            bail!("Steam Apps entry for {app_id} could not be located in {}", source.display());
+        }
         if value.is_empty() {
             return Ok(text.to_owned());
         }
@@ -286,11 +313,17 @@ fn block(text: &str, key: &str, start: usize, end: usize) -> Option<Block> {
         while cursor < end && bytes[cursor].is_ascii_whitespace() {
             cursor += 1;
         }
-        if candidate.eq_ignore_ascii_case(key) && cursor < end && bytes[cursor] == b'{' {
+        if cursor < end && bytes[cursor] == b'{' {
             let close = block_end(bytes, cursor)?;
-            if close <= end {
+            if candidate.eq_ignore_ascii_case(key) && close < end {
                 return Some(Block { open: cursor, close });
             }
+            i = close + 1;
+            continue;
+        }
+        if cursor < end && bytes[cursor] == b'"' {
+            i = quoted_end(bytes, cursor)? + 1;
+            continue;
         }
         i = quote_end + 1;
     }

@@ -150,6 +150,8 @@ package struct LauncherCore {
         try LauncherLog.withAppID(game.appID) {
             let controller = SteamProcessController(settings: settings.steam)
             guard try controller.isRunning() else { return false }
+            try SteamLaunchOptionsManager(helper: helper, steamSettings: settings.steam)
+                .validateAccountBeforeQuitting(appID: game.appID)
             LauncherLog.logger.info("Stopping Steam for grouped configuration changes")
             try controller.quitAndWait()
             return true
